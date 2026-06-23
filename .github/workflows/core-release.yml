@@ -1,0 +1,124 @@
+name: Backend Core Release
+
+on:
+  push:
+    tags:
+      - core-v*
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Release tag to create, for example core-v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backend-core-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build core (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            output: opal-core-linux-amd64
+          - goos: windows
+            goarch: amd64
+            output: opal-core-windows-amd64.exe
+          - goos: darwin
+            goarch: amd64
+            output: opal-core-darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            output: opal-core-darwin-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build binary
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          OUTPUT: ${{ matrix.output }}
+        run: |
+          mkdir -p dist
+
+          mapfile -t main_packages < <(go list -f '{{ if eq .Name "main" }}{{ .ImportPath }}{{ end }}' ./... | sed '/^$/d')
+
+          if [[ ${#main_packages[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one main package for release, found ${#main_packages[@]}."
+            printf '%s\n' "${main_packages[@]}"
+            exit 1
+          fi
+
+          go build -trimpath -ldflags="-s -w" -o "dist/${OUTPUT}" "${main_packages[0]}"
+
+      - name: Upload core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output }}
+          path: dist/${{ matrix.output }}
+          if-no-files-found: error
+
+  release:
+    name: Publish core release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.tag_name }}"
+          fi
+
+          if [[ ! "$tag" =~ ^core-v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Release tag must look like core-v1.2.3 or core-v1.2.3-rc.1"
+            exit 1
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download core artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --title "Opal Core ${TAG_NAME}" \
+              --notes "Opal Go sidecar binaries for desktop packaging."
+          fi
