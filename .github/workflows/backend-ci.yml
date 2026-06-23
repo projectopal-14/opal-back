@@ -1,0 +1,125 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect Go project
+    runs-on: ubuntu-latest
+    outputs:
+      has_go_mod: ${{ steps.detect.outputs.has_go_mod }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Detect go.mod
+        id: detect
+        shell: bash
+        run: |
+          if [[ -f go.mod ]]; then
+            echo "has_go_mod=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_go_mod=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::go.mod not found yet. Go tests and binary build are skipped until the backend project is initialized."
+          fi
+
+  test:
+    name: Test Go
+    needs: detect
+    if: needs.detect.outputs.has_go_mod == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run tests
+        run: go test ./...
+
+  build:
+    name: Build Go binary (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs:
+      - detect
+      - test
+    if: needs.detect.outputs.has_go_mod == 'true'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            extension: ""
+          - goos: windows
+            goarch: amd64
+            extension: ".exe"
+          - goos: darwin
+            goarch: amd64
+            extension: ""
+          - goos: darwin
+            goarch: arm64
+            extension: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build main packages
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          mkdir -p dist
+
+          mapfile -t main_packages < <(go list -f '{{ if eq .Name "main" }}{{ .ImportPath }}{{ end }}' ./... | sed '/^$/d')
+
+          if [[ ${#main_packages[@]} -eq 0 ]]; then
+            echo "::error::No main packages found. Add a cmd/<name>/main.go package to build a binary."
+            exit 1
+          fi
+
+          for package in "${main_packages[@]}"; do
+            binary_name="$(basename "$package")-${GOOS}-${GOARCH}${EXTENSION}"
+            go build -trimpath -ldflags="-s -w" -o "dist/${binary_name}" "$package"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: opal-back-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
